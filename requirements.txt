@@ -1,0 +1,5 @@
+ultralytics>=8.4
+opencv-python
+pandas
+pyyaml
+# Install the CUDA build of PyTorch for your GPU first: https://pytorch.org/get-started/locally/
