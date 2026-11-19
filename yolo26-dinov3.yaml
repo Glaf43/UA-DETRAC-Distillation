@@ -1,0 +1,46 @@
+# YOLO26 with a DINOv3 ViT backbone (ViTDet-style simple feature pyramid) + original YOLO26 neck/head.
+# Requires `import dinov3_yolo` before building. Choose the neck/head scale via the file name, e.g.
+#   YOLO("yolo26s-dinov3.yaml"), YOLO("yolo26m-dinov3.yaml"), YOLO("yolo26l-dinov3.yaml")
+#
+# Default backbone: DINOv3 ViT-S/16 (21M params, hidden 384), taps blocks 4/8/12.
+# Other backbones -> change layer 0 and the c_in of layer 1:
+#   ViT-B/16: [-1, 1, DINOv3, ["vitb16", [4, 8, 12], True]]   and   SimpleFeaturePyramid, [768, ...]
+#   ViT-L/16: [-1, 1, DINOv3, ["vitl16", [8, 16, 24], True]]  and   SimpleFeaturePyramid, [1024, ...]
+
+nc: 4 # number of classes (UA-DETRAC: car, bus, van, others) - overridden by the dataset yaml
+end2end: True
+reg_max: 1
+scales:
+  # [depth, width, max_channels] - only affect the neck/head; the ViT is fixed size
+  n: [0.50, 0.25, 1024]
+  s: [0.50, 0.50, 1024]
+  m: [0.50, 1.00, 512]
+  l: [1.00, 1.00, 512]
+  x: [1.00, 1.50, 512]
+
+backbone:
+  # [from, repeats, module, args]
+  - [-1, 1, DINOv3, ["vits16", [4, 8, 12], True]] # 0  ViT -> 3 maps @ stride 16
+  - [-1, 1, SimpleFeaturePyramid, [384, [256, 512, 512]]] # 1  -> [P3/8, P4/16, P5/32]
+  - [1, 1, Index, [256, 0]] # 2-P3/8
+  - [1, 1, Index, [512, 1]] # 3-P4/16
+  - [1, 1, Index, [512, 2]] # 4-P5/32
+
+head: # unchanged YOLO26 neck + end-to-end Detect, with re-pointed indices
+  - [-1, 1, nn.Upsample, [None, 2, "nearest"]]
+  - [[-1, 3], 1, Concat, [1]] # cat P4
+  - [-1, 2, C3k2, [512, True]] # 7
+
+  - [-1, 1, nn.Upsample, [None, 2, "nearest"]]
+  - [[-1, 2], 1, Concat, [1]] # cat P3
+  - [-1, 2, C3k2, [256, True]] # 10 (P3/8-small)
+
+  - [-1, 1, Conv, [256, 3, 2]]
+  - [[-1, 7], 1, Concat, [1]] # cat head P4
+  - [-1, 2, C3k2, [512, True]] # 13 (P4/16-medium)
+
+  - [-1, 1, Conv, [512, 3, 2]]
+  - [[-1, 4], 1, Concat, [1]] # cat P5
+  - [-1, 1, C3k2, [1024, True, 0.5, True]] # 16 (P5/32-large)
+
+  - [[10, 13, 16], 1, Detect, [nc]] # Detect(P3, P4, P5)
