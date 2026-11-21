@@ -9,22 +9,52 @@ DINOv3 backbone (two-stage recipe):
   python train.py --data DETRAC.yaml --scale l --backbone dinov3 --epochs1 30 --epochs2 50
   python train.py --data DETRAC.yaml --backbone dinov3 --stage2-only --epochs2 80   # skip frozen stage
 
+Resume after an interruption (Spot VM preempted, SSH dropped, Kaggle session limit, ...):
+  re-run the exact same command with --resume added. For DINOv3 it figures out which stage to continue.
+
+Quick smoke test on 5% of the data:
+  python train.py --data DETRAC.yaml --scale s --epochs 1 --fraction 0.05
+
 Tip: give both runs the same total epochs, imgsz and batch for a fair comparison.
+Run folders are fixed (<project>/<run name>), so starting a run WITHOUT --resume overwrites a previous one.
 """
 
 import argparse
 from pathlib import Path
 
+import torch
 from ultralytics import YOLO
 
 HERE = Path(__file__).resolve().parent
 
 
+def run_state(run_dir: Path) -> str:
+    """Return 'none' (never started), 'partial' (interrupted, resumable) or 'done' for a run folder."""
+    last = run_dir / "weights" / "last.pt"
+    if not last.exists():
+        return "none"
+    ckpt = torch.load(last, map_location="cpu", weights_only=False)
+    # Ultralytics strips the optimizer from last.pt when training finishes normally.
+    return "done" if ckpt.get("optimizer") is None else "partial"
+
+
 def train_standard(a, common):
     """Plain YOLO with its own CNN backbone - Ultralytics' default recipe."""
+    name = f"yolo{a.version}{a.scale}"
+    run_dir = Path(common["project"]) / name
+
+    if a.resume:
+        state = run_state(run_dir)
+        if state == "partial":
+            YOLO(str(run_dir / "weights" / "last.pt")).train(resume=True)
+            return
+        if state == "done":
+            print(f"{run_dir} already finished - nothing to resume.")
+            return
+        print(f"No interrupted run in {run_dir} - starting fresh.")
+
     src = f"yolo{a.version}{a.scale}.yaml" if a.scratch else f"yolo{a.version}{a.scale}.pt"
-    model = YOLO(src)
-    model.train(epochs=a.epochs, name=f"yolo{a.version}{a.scale}", **common)
+    YOLO(src).train(epochs=a.epochs, name=name, **common)
 
 
 def train_dinov3(a, common):
@@ -44,23 +74,41 @@ def train_dinov3(a, common):
         cos_lr=True,
         **common,
     )
+    name1, name2 = f"yolo26{a.scale}-dinov3_stage1", f"yolo26{a.scale}-dinov3_stage2"
+    dir1, dir2 = Path(common["project"]) / name1, Path(common["project"]) / name2
+    trainer2 = make_trainer(a.vit_lr_mult)
+    run_stage1 = not a.stage2_only
 
-    model = YOLO(cfg_scaled)
-    weights = None
+    if a.resume:
+        s1 = run_state(dir1) if run_stage1 else "done"
+        s2 = run_state(dir2)
+        if s2 == "done":
+            print(f"{dir2} already finished - nothing to resume.")
+            return
+        if s2 == "partial":  # interrupted during stage 2
+            YOLO(str(dir2 / "weights" / "last.pt")).train(resume=True, trainer=trainer2)
+            return
+        if s1 == "partial":  # interrupted during stage 1 -> finish it, then fall through to stage 2
+            YOLO(str(dir1 / "weights" / "last.pt")).train(resume=True)
+            run_stage1 = False
+        elif s1 == "done":  # stage 1 finished, stage 2 never started
+            run_stage1 = False
+        else:
+            print("No interrupted DINOv3 run found - starting fresh.")
 
-    if not a.stage2_only:
+    if run_stage1:
         # freeze=1 freezes layer model.0 = the DINOv3 ViT; adapter (model.1) + neck + head train.
-        model.train(epochs=a.epochs1, lr0=a.lr, freeze=1, name=f"yolo26{a.scale}-dinov3_stage1", **vit_common)
-        weights = Path(model.trainer.best)
+        YOLO(cfg_scaled).train(epochs=a.epochs1, lr0=a.lr, freeze=1, name=name1, **vit_common)
 
     if a.epochs2 > 0:
-        if weights is not None:
-            model = YOLO(str(weights))
+        best1 = dir1 / "weights" / "best.pt"
+        from_stage1 = not a.stage2_only and best1.exists()
+        model = YOLO(str(best1)) if from_stage1 else YOLO(cfg_scaled)
         model.train(
             epochs=a.epochs2,
-            lr0=a.lr * 0.5 if weights else a.lr,
-            trainer=make_trainer(a.vit_lr_mult),
-            name=f"yolo26{a.scale}-dinov3_stage2",
+            lr0=a.lr * 0.5 if from_stage1 else a.lr,
+            trainer=trainer2,
+            name=name2,
             **vit_common,
         )
 
@@ -74,7 +122,10 @@ def main():
     ap.add_argument("--batch", type=int, default=16)
     ap.add_argument("--device", default=None, help="e.g. 0, 0,1 or cpu")
     ap.add_argument("--workers", type=int, default=8)
-    ap.add_argument("--project", default="runs/dinov3_yolo26")
+    ap.add_argument("--project", default="runs", help="output folder")
+    ap.add_argument("--fraction", type=float, default=1.0, help="train on this fraction of the train set")
+    ap.add_argument("--cache", default=None, choices=["ram", "disk"], help="cache images to speed up loading")
+    ap.add_argument("--resume", action="store_true", help="continue an interrupted run (same command + --resume)")
 
     std = ap.add_argument_group("standard YOLO (--backbone yolo)")
     std.add_argument("--version", default="26", help="YOLO version, e.g. 26 or 11")
@@ -96,7 +147,10 @@ def main():
         batch=a.batch,
         device=a.device,
         workers=a.workers,
-        project=a.project,
+        project=str(Path(a.project).resolve()),  # absolute -> run folders are exactly <project>/<name>
+        exist_ok=True,  # fixed folder names so --resume can find them
+        fraction=a.fraction,
+        cache=a.cache or False,
         amp=True,
     )
 
