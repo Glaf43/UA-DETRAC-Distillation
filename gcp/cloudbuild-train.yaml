@@ -1,0 +1,10 @@
+# Build the training image in the cloud (no local Docker needed). Run from the project root:
+#   gcloud builds submit --config gcp/cloudbuild-train.yaml --substitutions=_IMAGE=REGION-docker.pkg.dev/PROJECT/REPO/detrac-train:v1
+steps:
+  - name: gcr.io/cloud-builders/docker
+    args: ["build", "-f", "gcp/Dockerfile.train", "-t", "${_IMAGE}", "."]
+images: ["${_IMAGE}"]
+options:
+  machineType: E2_HIGHCPU_8   # the CUDA base image is large; the default builder is slow
+  diskSizeGb: 100
+timeout: 3600s

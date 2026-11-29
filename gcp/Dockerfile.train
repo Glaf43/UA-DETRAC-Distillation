@@ -1,0 +1,18 @@
+# UA-DETRAC training image for Vertex AI (GPU).
+# Build context: the project root. The whole code folder is copied (train.py, evaluate.py,
+# distill.py, benchmark.py, common.py, model configs such as a DINOv3 YAML, custom backbone
+# modules, ...). Data, runs and weights are kept out by .gcloudignore.
+# Ultralytics' official image ships CUDA PyTorch + OpenCV. Pin a release tag for reproducible runs,
+# e.g. --build-arg BASE=ultralytics/ultralytics:8.4.216 (see hub.docker.com/r/ultralytics/ultralytics/tags).
+ARG BASE=ultralytics/ultralytics:latest
+FROM ${BASE}
+
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+RUN pip install --no-cache-dir "google-cloud-storage>=3.0" onnx onnxslim
+
+WORKDIR /app
+COPY . /app/
+# Extra Python packages your code needs (e.g. for the DINOv3 backbone) go in requirements-train.txt
+RUN if [ -f requirements-train.txt ]; then pip install --no-cache-dir -r requirements-train.txt; fi
+
+ENTRYPOINT ["python", "/app/gcp/train_entry.py"]

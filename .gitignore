@@ -1,0 +1,46 @@
+# Data — never commit the dataset or converted images
+dataset/
+yolo_detrac/
+DETRAC-*/
+*.jpg
+*.png
+*.cache
+
+# Training / evaluation outputs
+runs/
+eval/
+*.pt
+*.onnx
+*.engine
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.ipynb_checkpoints/
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Local training outputs
+out_local/
+runs_*/
+*.openvino_model/
+*.tflite
+
+# Secrets - never commit keys or tokens
+github_vehicle_tracking_key*
+id_rsa*
+id_ed25519*
+*.pem
+.env
+
+# Separate repo checked out inside this folder (has its own .git)
+UA-DETRAC-Distillation/
+
+# Scratch
+dinov3_smoke.py
