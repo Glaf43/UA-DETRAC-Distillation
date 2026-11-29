@@ -1,0 +1,50 @@
+# Files NOT uploaded when running `gcloud builds submit` from this folder.
+# The training image copies the whole code folder, so keep data, outputs and weights out of it.
+.gcloudignore
+.git
+.gitignore
+__pycache__/
+*.pyc
+.venv/
+venv/
+env/
+
+# data
+dataset/
+yolo_detrac*/
+*.tar
+*.tar.gz
+*.zip
+
+# outputs
+runs/
+eval/
+bench/
+cloud_runs/
+out_local/
+*.npz
+*.log
+
+# weights and exports (the job downloads COCO / DINOv3 weights itself)
+*.pt
+*.pth
+*.safetensors
+*.onnx
+*.engine
+*_openvino_model/
+
+# secrets: never bake tokens or keys into an image
+.env
+*.json.key
+*credentials*.json
+
+# the serving image is built separately from gcp/serve/
+gcp/serve/
+
+# SSH keys and local-only files
+github_vehicle_tracking_key*
+id_rsa*
+id_ed25519*
+*.pem
+.idea/
+dinov3_smoke.py
