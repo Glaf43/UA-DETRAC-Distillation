@@ -1,0 +1,3 @@
+# Extra packages for the training image (installed by gcp/Dockerfile.train)
+# DINOv3 backbone (dinov3_yolo.py) - tested with transformers 5.x
+transformers>=5.0
