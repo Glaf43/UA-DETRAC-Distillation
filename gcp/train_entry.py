@@ -38,11 +38,15 @@ import threading
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # /app
+import dinov3_yolo
+
 WORK = Path(os.getenv("WORK_DIR", "/tmp/work")).resolve()
 RUNS = WORK / "runs"  # --project for train.py / distill.py
 APP = Path(__file__).resolve().parent  # in the image, the project scripts sit next to this file
 if not (APP / "train.py").exists() and (APP.parent / "train.py").exists():
     APP = APP.parent  # running from the project folder: this file is in gcp/, scripts one level up
+
 
 
 # ----------------------------------------------------------------------------------

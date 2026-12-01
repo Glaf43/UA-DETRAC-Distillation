@@ -8,6 +8,7 @@ ARG BASE=ultralytics/ultralytics:latest
 FROM ${BASE}
 
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+ENV PYTHONPATH=/app
 RUN pip install --no-cache-dir "google-cloud-storage>=3.0" onnx onnxslim
 
 WORKDIR /app
