@@ -6,6 +6,10 @@ Adds two layers that Ultralytics' YAML parser can use:
                             transformer blocks, all at stride 16.
     SimpleFeaturePyramid -> ViTDet-style adapter that turns those 3 stride-16 maps into the
                             P3/8, P4/16, P5/32 pyramid the YOLO26 neck expects.
+    DetailFeaturePyramid -> same pyramid, plus a small ResNet-18 branch on the full-resolution image
+                            so P3/P4 get real stride-8/16 detail (see yolo26-dinov3-detail.yaml).
+    DINOv3ConvNeXt       -> DINOv3 ConvNeXt (T/S/B/L) returning real stride 8/16/32 maps; no adapter
+                            needed (see yolo26-dinov3-convnext.yaml).
 
 The YOLO26 neck + end-to-end Detect head are kept unchanged (see yolo26-dinov3.yaml).
 
@@ -54,8 +58,12 @@ class DINOv3(nn.Module):
     Output: list of 3 tensors, each (B, hidden_size, H/16, W/16).
     """
 
-    def __init__(self, weights: str = "vits16", out_indices=(4, 8, 12), pretrained: bool = True):
+    def __init__(self, weights: str = "vits16", out_indices=(4, 8, 12), pretrained: bool = True,
+                 return_image: bool = False):
         super().__init__()
+        # True -> also return the input image as a 4th output, for DetailFeaturePyramid's CNN branch.
+        # Kept as a separate flag so layer 0 stays "just the ViT" (freeze=1 freezes only the ViT).
+        self.return_image = return_image
         from transformers import DINOv3ViTBackbone, DINOv3ViTConfig
 
         out_indices = list(out_indices)
@@ -99,6 +107,7 @@ class DINOv3(nn.Module):
         # The blocks are run by hand instead of calling self.vit(...): the Hugging Face forward installs
         # output-capturing hooks (closures) that cannot be pickled, and Ultralytics pickles the whole
         # model when it saves checkpoints. The math is identical to DINOv3ViTBackbone.forward.
+        image = x  # raw [0, 1] input, passed on unchanged when return_image=True
         b, _, h, w = x.shape
         ph, pw = (-h) % self.patch, (-w) % self.patch  # Ultralytics uses multiples of 32, but be safe
         if ph or pw:
@@ -117,6 +126,8 @@ class DINOv3(nn.Module):
                 outs.append(t.transpose(1, 2).reshape(b, -1, gh, gw))
             if i == self.out_indices[-1]:
                 break  # skip unused deeper blocks
+        if getattr(self, "return_image", False):  # getattr: checkpoints saved before this flag existed
+            outs.append(image)
         return outs
 
 
@@ -154,12 +165,158 @@ class SimpleFeaturePyramid(nn.Module):
         return [self.p3(f_shallow), self.p4(f_mid), self.p5(f_deep)]
 
 
+DINOV3_CONVNEXT_WEIGHTS = {
+    "convnext_tiny": "facebook/dinov3-convnext-tiny-pretrain-lvd1689m",
+    "convnext_small": "facebook/dinov3-convnext-small-pretrain-lvd1689m",
+    "convnext_base": "facebook/dinov3-convnext-base-pretrain-lvd1689m",
+    "convnext_large": "facebook/dinov3-convnext-large-pretrain-lvd1689m",
+}
+_CONVNEXT_CFG = {  # only used when pretrained=False (smoke tests without downloading weights)
+    "convnext_tiny": dict(depths=[3, 3, 9, 3], hidden_sizes=[96, 192, 384, 768]),
+    "convnext_small": dict(depths=[3, 3, 27, 3], hidden_sizes=[96, 192, 384, 768]),
+    "convnext_base": dict(depths=[3, 3, 27, 3], hidden_sizes=[128, 256, 512, 1024]),
+    "convnext_large": dict(depths=[3, 3, 27, 3], hidden_sizes=[192, 384, 768, 1536]),
+}
+
+
+class _LayerNorm2d(nn.LayerNorm):
+    """LayerNorm over channels for NCHW maps (as ConvNeXt detectors put on each output stage)."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return super().forward(x.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
+
+
+class DINOv3ConvNeXt(nn.Module):
+    """DINOv3 ConvNeXt backbone (distilled from DINOv3 ViT-7B). Natively multi-scale.
+
+    Args:
+        weights (str): short name in DINOV3_CONVNEXT_WEIGHTS, a Hugging Face repo id, or a local dir.
+        out_stages (list[int]): ConvNeXt stages to return (0-3 = stride 4, 8, 16, 32). Default P3-P5.
+        pretrained (bool): load pretrained weights; False builds a randomly initialised ConvNeXt.
+
+    Input:  images in [0, 1] RGB, (B, 3, H, W).
+    Output: list of maps, e.g. ConvNeXt-T: [192 ch @ /8, 384 ch @ /16, 768 ch @ /32].
+            No feature pyramid adapter needed - wire them straight to the YOLO neck with Index layers.
+    """
+
+    def __init__(self, weights: str = "convnext_tiny", out_stages=(1, 2, 3), pretrained: bool = True):
+        super().__init__()
+        from transformers import DINOv3ConvNextConfig, DINOv3ConvNextModel
+
+        if pretrained:
+            net = DINOv3ConvNextModel.from_pretrained(DINOV3_CONVNEXT_WEIGHTS.get(weights, weights))
+        else:
+            net = DINOv3ConvNextModel(DINOv3ConvNextConfig(**_CONVNEXT_CFG[weights]))
+        # Keep only the conv stages; the pooling / final norm are for image-level features.
+        self.stages = net.model.stages
+        self.out_stages = sorted(out_stages)
+        widths = net.config.hidden_sizes
+        self.out_channels = [widths[i] for i in self.out_stages]
+        self.norms = nn.ModuleList(_LayerNorm2d(c, eps=1e-6) for c in self.out_channels)
+        self.register_buffer("mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1), persistent=False)
+        self.register_buffer("std", torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1), persistent=False)
+
+    def forward(self, x: torch.Tensor) -> list[torch.Tensor]:
+        # Stages are run by hand (not via the Hugging Face forward) so no unpicklable output-capturing
+        # hooks get installed - same reason as in DINOv3.forward.
+        x = (x - self.mean.to(x.dtype)) / self.std.to(x.dtype)
+        outs = []
+        for i, stage in enumerate(self.stages):
+            x = stage(x)
+            if i in self.out_stages:
+                outs.append(self.norms[len(outs)](x))
+            if i == self.out_stages[-1]:
+                break
+        return outs
+
+
+def _match(x: torch.Tensor, ref: torch.Tensor) -> torch.Tensor:
+    """Resize x to ref's spatial size if they differ (odd input sizes, padding)."""
+    if x.shape[-2:] != ref.shape[-2:]:
+        x = F.interpolate(x, size=ref.shape[-2:], mode="bilinear", align_corners=False)
+    return x
+
+
+class DetailStem(nn.Module):
+    """Small CNN that sees the full-resolution image: ResNet-18 up to layer3.
+
+    Gives real (not upsampled) stride-8 detail for small vehicles, which a stride-16 ViT can't provide.
+
+    Output: (c3: 128 ch @ stride 8, c4: 256 ch @ stride 16). About 2.8M parameters.
+    """
+
+    def __init__(self, pretrained: bool = True):
+        super().__init__()
+        from torchvision.models import ResNet18_Weights, resnet18
+
+        try:
+            r = resnet18(weights=ResNet18_Weights.IMAGENET1K_V1 if pretrained else None)
+        except Exception as e:  # no internet / blocked download -> train the stem from scratch
+            print(f"DetailStem: ImageNet ResNet-18 weights unavailable ({e}); using random init")
+            r = resnet18(weights=None)
+        self.stem = nn.Sequential(r.conv1, r.bn1, r.relu, r.maxpool, r.layer1)  # stride 4, 64 ch
+        self.layer2 = r.layer2  # stride 8, 128 ch
+        self.layer3 = r.layer3  # stride 16, 256 ch
+        self.register_buffer("mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1), persistent=False)
+        self.register_buffer("std", torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1), persistent=False)
+
+    def forward(self, x: torch.Tensor):
+        x = (x - self.mean.to(x.dtype)) / self.std.to(x.dtype)
+        c3 = self.layer2(self.stem(x))
+        c4 = self.layer3(c3)
+        return c3, c4
+
+
+class DetailFeaturePyramid(nn.Module):
+    """SimpleFeaturePyramid + a CNN detail branch (a light take on ViT-Adapter's "spatial prior").
+
+    P3 (stride 8)  = upsampled shallow ViT map  ++ CNN stride-8 map   -> fused   (small objects)
+    P4 (stride 16) = middle ViT map             ++ CNN stride-16 map  -> fused
+    P5 (stride 32) = downsampled deep ViT map                         (large objects; ViT semantics)
+
+    Args:
+        c_in (int): ViT hidden size (384 ViT-S, 768 ViT-B, 1024 ViT-L).
+        c_out (list[int]): output channels for [P3, P4, P5].
+        pretrained_stem (bool): start the CNN branch from ImageNet ResNet-18 weights.
+
+    Input:  [shallow, middle, deep, image] from DINOv3(..., return_image=True).
+    Output: [P3, P4, P5], same as SimpleFeaturePyramid, so the YOLO26 neck/head need no changes.
+    """
+
+    def __init__(self, c_in: int, c_out=(256, 512, 512), pretrained_stem: bool = True):
+        super().__init__()
+        c3, c4, c5 = c_out
+        self.detail = DetailStem(pretrained_stem)
+        self.vit_p3 = nn.Sequential(  # 2x upsample of the shallow ViT map, as in SimpleFeaturePyramid
+            nn.ConvTranspose2d(c_in, c_in // 2, 2, 2),
+            nn.BatchNorm2d(c_in // 2),
+            nn.SiLU(inplace=True),
+        )
+        self.p3 = nn.Sequential(_ConvBNAct(c_in // 2 + 128, c3, 1), _ConvBNAct(c3, c3, 3), _ConvBNAct(c3, c3, 3))
+        self.p4 = nn.Sequential(_ConvBNAct(c_in + 256, c4, 1), _ConvBNAct(c4, c4, 3))
+        self.p5 = nn.Sequential(_ConvBNAct(c_in, c5, 3, 2), _ConvBNAct(c5, c5, 3))  # 2x downsample
+
+    def forward(self, feats: list[torch.Tensor]) -> list[torch.Tensor]:
+        if len(feats) != 4:
+            raise ValueError("DetailFeaturePyramid needs the image: set the DINOv3 layer's 4th arg "
+                             "(return_image) to True in the model yaml")
+        f_shallow, f_mid, f_deep, image = feats
+        d3, d4 = self.detail(image)
+        v3 = self.vit_p3(f_shallow)
+        p3 = self.p3(torch.cat([v3, _match(d3, v3)], 1))
+        p4 = self.p4(torch.cat([f_mid, _match(d4, f_mid)], 1))
+        p5 = self.p5(f_deep)
+        return [p3, p4, p5]
+
+
 def register():
     """Make the layers visible to Ultralytics' YAML parser (it resolves names via tasks.globals())."""
     import ultralytics.nn.tasks as tasks
 
     tasks.DINOv3 = DINOv3
     tasks.SimpleFeaturePyramid = SimpleFeaturePyramid
+    tasks.DetailFeaturePyramid = DetailFeaturePyramid
+    tasks.DINOv3ConvNeXt = DINOv3ConvNeXt
 
 
 def make_trainer(backbone_lr_mult: float = 0.1):
