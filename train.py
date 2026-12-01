@@ -54,7 +54,7 @@ def train_standard(a, common):
         print(f"No interrupted run in {run_dir} - starting fresh.")
 
     src = f"yolo{a.version}{a.scale}.yaml" if a.scratch else f"yolo{a.version}{a.scale}.pt"
-    YOLO(src).train(epochs=a.epochs, name=name, **common)
+    YOLO(src).train(epochs=a.epochs, name=name, patience=a.patience, **common)
 
 
 def train_dinov3(a, common):
@@ -107,6 +107,7 @@ def train_dinov3(a, common):
         model.train(
             epochs=a.epochs2,
             lr0=a.lr * 0.5 if from_stage1 else a.lr,
+            patience=a.patience,  # early stop stage 2 only; stage 1 keeps its full cosine schedule
             trainer=trainer2,
             name=name2,
             **vit_common,
@@ -139,6 +140,10 @@ def main():
     vit.add_argument("--lr", type=float, default=1e-3, help="AdamW lr for neck/head")
     vit.add_argument("--vit-lr-mult", type=float, default=0.1, help="ViT lr = lr * this in stage 2")
     vit.add_argument("--stage2-only", action="store_true")
+
+    ap.add_argument("--patience", type=int, default=100, help="early stop after N epochs without val improvement (stage 2 for DINOv3)")
+    ap.add_argument("--close-mosaic", type=int, default=10, help="turn off mosaic for the last N epochs")
+    ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
 
     common = dict(
@@ -147,6 +152,9 @@ def main():
         batch=a.batch,
         device=a.device,
         workers=a.workers,
+        close_mosaic=a.close_mosaic,
+        seed=a.seed,
+        deterministic=False,  # True is slower on GPU and can't be enforced for every op
         project=str(Path(a.project).resolve()),  # absolute -> run folders are exactly <project>/<name>
         exist_ok=True,  # fixed folder names so --resume can find them
         fraction=a.fraction,
