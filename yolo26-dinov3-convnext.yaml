@@ -1,0 +1,48 @@
+# YOLO26 with a DINOv3 ConvNeXt-Tiny backbone + original YOLO26 neck/head.
+# Requires `import dinov3_yolo` before building. Scale comes from the file name, e.g.
+#   python train.py --data DETRAC.yaml --scale l --backbone dinov3 --cfg yolo26-dinov3-convnext.yaml
+#
+# ConvNeXt is multi-scale by design, so there is no feature pyramid adapter: stages 1/2/3 give real
+# stride 8/16/32 maps that go straight to the neck. freeze=1 (stage 1) freezes the ConvNeXt.
+#
+# Other sizes -> change layer 0 and the Index channels:
+#   ConvNeXt-S: ["convnext_small", [1, 2, 3], True]   channels 192 / 384 / 768  (same as Tiny)
+#   ConvNeXt-B: ["convnext_base",  [1, 2, 3], True]   channels 256 / 512 / 1024
+#   ConvNeXt-L: ["convnext_large", [1, 2, 3], True]   channels 384 / 768 / 1536
+
+nc: 4 # number of classes (UA-DETRAC: car, bus, van, others) - overridden by the dataset yaml
+end2end: True
+reg_max: 1
+scales:
+  # [depth, width, max_channels] - only affect the neck/head; the ConvNeXt is fixed size
+  n: [0.50, 0.25, 1024]
+  s: [0.50, 0.50, 1024]
+  m: [0.50, 1.00, 512]
+  l: [1.00, 1.00, 512]
+  x: [1.00, 1.50, 512]
+
+backbone:
+  # [from, repeats, module, args]
+  - [-1, 1, DINOv3ConvNeXt, ["convnext_tiny", [1, 2, 3], True]] # 0  -> [/8, /16, /32]
+  - [0, 1, Index, [192, 0]] # 1-P3/8
+  - [0, 1, Index, [384, 1]] # 2-P4/16
+  - [0, 1, Index, [768, 2]] # 3-P5/32
+
+head: # unchanged YOLO26 neck + end-to-end Detect (indices shifted by -1: one fewer backbone layer)
+  - [-1, 1, nn.Upsample, [None, 2, "nearest"]]
+  - [[-1, 2], 1, Concat, [1]] # cat P4
+  - [-1, 2, C3k2, [512, True]] # 6
+
+  - [-1, 1, nn.Upsample, [None, 2, "nearest"]]
+  - [[-1, 1], 1, Concat, [1]] # cat P3
+  - [-1, 2, C3k2, [256, True]] # 9 (P3/8-small)
+
+  - [-1, 1, Conv, [256, 3, 2]]
+  - [[-1, 6], 1, Concat, [1]] # cat head P4
+  - [-1, 2, C3k2, [512, True]] # 12 (P4/16-medium)
+
+  - [-1, 1, Conv, [512, 3, 2]]
+  - [[-1, 3], 1, Concat, [1]] # cat P5
+  - [-1, 1, C3k2, [1024, True, 0.5, True]] # 15 (P5/32-large)
+
+  - [[9, 12, 15], 1, Detect, [nc]] # Detect(P3, P4, P5)
