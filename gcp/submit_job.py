@@ -54,6 +54,11 @@ def main() -> None:
     ap.add_argument("--disk-gb", type=int, default=200, help="Boot disk (dataset is extracted here)")
     ap.add_argument("--spot", action="store_true", help="Spot VM: much cheaper, may be preempted "
                     "(the job resumes from its last checkpoint)")
+    ap.add_argument("--flex-start", action="store_true",
+                    help="Dynamic Workload Scheduler: queue the job until GPUs are free (fixes 'Resources are "
+                         "insufficient in region'). Uses the PREEMPTIBLE GPU quota, but the VM is not preempted")
+    ap.add_argument("--max-wait-hours", type=float, default=24,
+                    help="--flex-start: give up if no GPU is free within this many hours (0 = wait indefinitely)")
     ap.add_argument("--benchmark", action="store_true", help="Also benchmark TensorRT/ONNX on the GPU")
     ap.add_argument("--timeout-hours", type=float, default=24)
     ap.add_argument("--service-account", help="Custom service account for the job (optional)")
@@ -124,11 +129,16 @@ def main() -> None:
                   restart_job_on_worker_restart=True)  # restart (and resume) after preemption
     if args.service_account:
         run_kw["service_account"] = args.service_account
+    if args.spot and args.flex_start:
+        ap.error("use either --spot or --flex-start, not both")
     if args.spot:
         run_kw["scheduling_strategy"] = custom_job_types.Scheduling.Strategy.SPOT
+    if args.flex_start:
+        run_kw["scheduling_strategy"] = custom_job_types.Scheduling.Strategy.FLEX_START
+        run_kw["max_wait_duration"] = int(args.max_wait_hours * 3600)  # seconds
 
     print(f"Submitting detrac-{args.name}: {args.machine_type} + {args.accelerator_count}x "
-          f"{args.accelerator}{' (Spot)' if args.spot else ''}")
+          f"{args.accelerator}{' (Spot)' if args.spot else ''}{' (flex-start: queued until a GPU is free)' if args.flex_start else ''}")
     print(f"  outputs -> {base_output}/")
     print(f"  args    -> {' '.join(container_args)}")
     if len(env) > 1:
